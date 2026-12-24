@@ -1,0 +1,7 @@
+/datasets/
+/pretrained/
+/exp/
+__pycache__/
+*.pth
+*.safetensors
+events.out.tfevents.*

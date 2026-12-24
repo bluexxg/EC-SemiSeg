@@ -19,7 +19,7 @@ class SemiDataset(Dataset):
         self.mode = mode
         self.size = size
         
-        if mode == 'train_l' or mode == 'train_u':
+        if id_path is not None or mode in ('train_l', 'train_u'):
             with open(id_path, 'r') as f:
                 self.ids = f.read().splitlines()
             if mode == 'train_l' and nsample is not None and nsample > len(self.ids):

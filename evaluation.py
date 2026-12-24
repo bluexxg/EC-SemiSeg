@@ -10,9 +10,12 @@ def evaluate(model, loader, mode, cfg, multiplier=None):
     assert mode in ['original', 'center_crop', 'sliding_window']
     intersection_meter = AverageMeter()
     union_meter = AverageMeter()
+    protocol = cfg.get('ablation') is not None
+    nclass = cfg['nclass']
+    confusion = torch.zeros((nclass, nclass), dtype=torch.long, device='cuda') if protocol else None
 
     with torch.no_grad():
-        for img, mask, id in loader:
+        for index, (img, mask, id) in enumerate(loader):
             
             img = img.cuda()
                 
@@ -54,6 +57,12 @@ def evaluate(model, loader, mode, cfg, multiplier=None):
             
             pred = pred.argmax(dim=1)
 
+            if protocol and index * dist.get_world_size() + dist.get_rank() < len(loader.dataset):
+                target = mask.to(pred.device)
+                valid = (target >= (1 if cfg['dataset'] == 'loveda' else 0)) & (target < nclass)
+                entries = target[valid] * nclass + pred[valid]
+                confusion += entries.bincount(minlength=nclass ** 2).reshape(nclass, nclass)
+
             intersection, union, target = \
                 intersectionAndUnion(pred.cpu().numpy(), mask.numpy(), cfg['nclass'], 255)
 
@@ -71,4 +80,13 @@ def evaluate(model, loader, mode, cfg, multiplier=None):
     iou_class = intersection_meter.sum / (union_meter.sum + 1e-10) * 100.0
     mIOU = np.mean(iou_class)
 
+    if protocol:
+        dist.all_reduce(confusion)
+        confusion = confusion.cpu().numpy()
+        true_positives = confusion.diagonal()
+        protocol_iou = true_positives / (
+            confusion.sum(axis=0) + confusion.sum(axis=1) - true_positives + 1e-10
+        ) * 100.0
+        primary = protocol_iou[1:] if cfg['dataset'] == 'loveda' else protocol_iou[:5]
+        return mIOU, iou_class, (float(primary.mean()), protocol_iou, confusion)
     return mIOU, iou_class

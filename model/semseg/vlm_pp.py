@@ -26,6 +26,9 @@ class QwenVLPurifiedSemi:
         self.current_iter = 0
 
         self.cached_spatial_probs = None
+        self.audit_cache = cfg.get('ablation') is not None
+        self.cached_images = None
+        self.cache_audit = None
 
         self.use_vlm_on_mismatch = cfg.get('use_vlm_on_mismatch', True)
 
@@ -202,6 +205,8 @@ class QwenVLPurifiedSemi:
         device = images.device
 
         self.current_iter += 1
+        if self.audit_cache:
+            self.cache_audit = torch.zeros(2, dtype=torch.long, device=device)
 
         low_conf_mask = conf_scores < self.vlm_pp_conf_threshold
         if not low_conf_mask.any():
@@ -224,6 +229,14 @@ class QwenVLPurifiedSemi:
                 all_spatial_probs.append(spatial_probs)
 
             self.cached_spatial_probs = torch.stack(all_spatial_probs, dim=0).to(device)
+            if self.audit_cache:
+                self.cached_images = images.detach().clone()
+        elif self.audit_cache:
+            active = low_conf_mask.flatten(1).any(1)
+            different = (images != self.cached_images).flatten(1).any(1) if (
+                self.cached_images.shape == images.shape
+            ) else torch.ones_like(active)
+            self.cache_audit = torch.stack((active.sum(), (active & different).sum()))
 
         qwen_spatial = self.cached_spatial_probs
         if qwen_spatial.shape[0] != B:

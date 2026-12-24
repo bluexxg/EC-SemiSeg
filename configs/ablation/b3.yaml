@@ -1,0 +1,4 @@
+ablation: b3
+strong_views: 2
+comp_drop: true
+soft_weight: 0.1

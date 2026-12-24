@@ -7,6 +7,13 @@ from model.backbone.dinov2 import DINOv2
 from model.util.blocks import FeatureFusionBlock, _make_scratch
 
 
+DPT_CONFIGS = {
+    'small': {'encoder_size': 'small', 'features': 64, 'out_channels': [48, 96, 192, 384]},
+    'base': {'encoder_size': 'base', 'features': 128, 'out_channels': [96, 192, 384, 768]},
+    'large': {'encoder_size': 'large', 'features': 256, 'out_channels': [256, 512, 1024, 1024]},
+    'giant': {'encoder_size': 'giant', 'features': 384, 'out_channels': [1536, 1536, 1536, 1536]}
+}
+
 def _make_fusion_block(features, use_bn, size=None):
     return FeatureFusionBlock(
         features,
@@ -138,7 +145,12 @@ class DPT(nn.Module):
         for p in self.backbone.parameters():
             p.requires_grad = False
     
-    def forward(self, x, comp_drop=False):
+    def forward(self, x, comp_drop=False, strong_batch=None):
+        if strong_batch is not None:
+            return self._forward(x), self._forward(strong_batch, comp_drop)
+        return self._forward(x, comp_drop)
+
+    def _forward(self, x, comp_drop=False):
         patch_h, patch_w = x.shape[-2] // 14, x.shape[-1] // 14
         
         features = self.backbone.get_intermediate_layers(
@@ -148,7 +160,9 @@ class DPT(nn.Module):
         if comp_drop:
             bs, dim = features[0].shape[0], features[0].shape[-1]
             
-            dropout_mask1 = self.binomial.sample((bs // 2, dim)).cuda() * 2.0
+            if bs % 2:
+                raise ValueError('comp_drop requires two equally sized batches')
+            dropout_mask1 = self.binomial.sample((bs // 2, dim)).to(x.device) * 2.0
             dropout_mask2 = 2.0 - dropout_mask1
             dropout_prob = 0.5
             num_kept = int(bs // 2 * (1 - dropout_prob))
