@@ -26,6 +26,7 @@ from evaluation import evaluate
 from util.ablation import cosine_ramp, cutmix, masked_strong_loss, purification_counts, report_iou
 from util.classes import CLASSES
 from util.ohem import ProbOhemCrossEntropy2d
+from util.text_prototypes import prototype_matrix, semantic_targets
 from util.utils import count_params, init_log, AverageMeter
 from util.dist_helper import setup_distributed
 
@@ -37,7 +38,8 @@ parser.add_argument('--unlabeled-id-path', type=str, required=True)
 parser.add_argument('--save-path', type=str, required=True)
 parser.add_argument('--local_rank', '--local-rank', default=0, type=int)
 parser.add_argument('--port', default=None, type=int)
-parser.add_argument('--ablation-config', help='YAML overrides for an ablation group')
+parser.add_argument('--ablation-config', action='append', default=[], help='YAML overrides applied in order')
+parser.add_argument('--text-prototypes', help='Offline CLIP prototype artifact')
 parser.add_argument('--val-id-path', help='Override the validation split')
 parser.add_argument('--seed', type=int, default=0)
 
@@ -58,12 +60,21 @@ def main():
     args = parser.parse_args()
 
     cfg = yaml.safe_load(Path(args.config).read_text())
-    if args.ablation_config:
-        cfg.update(yaml.safe_load(Path(args.ablation_config).read_text()))
+    for override in args.ablation_config:
+        cfg.update(yaml.safe_load(Path(override).read_text()))
     ablation = cfg.get('ablation') is not None
     strong_views = cfg.get('strong_views', 1)
     comp_drop = cfg.get('comp_drop', False)
     soft_peak = cfg.get('soft_weight', 0.0)
+    semantic_mode = cfg.get('semantic_mode')
+    semantic_unlabeled = cfg.get('semantic_unlabeled', False)
+    semantic_weight = cfg.get('semantic_weight', 0.1)
+    if semantic_mode and cfg['lock_backbone']:
+        raise ValueError('Semantic ablations require a trainable visual backbone')
+    if semantic_unlabeled and not semantic_mode:
+        raise ValueError('Unlabeled auxiliary supervision requires a semantic head')
+    if semantic_mode and args.text_prototypes:
+        cfg['prototype_sha256'] = hashlib.sha256(Path(args.text_prototypes).read_bytes()).hexdigest()
     use_cutmix = cfg.get('cutmix', cfg['batch_size'] > 1)
     if ablation and (strong_views not in (1, 2) or (strong_views == 1 and (comp_drop or soft_peak))):
         raise ValueError('comp_drop and soft consistency require two strong views')
@@ -110,6 +121,11 @@ def main():
 
     state_dict = torch.load(f'./pretrained/{cfg["backbone"]}.pth')
     model.backbone.load_state_dict(state_dict)
+    if semantic_mode:
+        prototypes = prototype_matrix(cfg['dataset'], semantic_mode, cfg.get('text_dim', 512),
+                                      args.seed, args.text_prototypes)
+        model.enable_semantic_head(prototypes, learnable=semantic_mode == 'learnable',
+                                   scale=cfg.get('text_scale', 10.0))
 
     if cfg['lock_backbone']:
         model.lock_backbone()
@@ -287,13 +303,28 @@ def main():
                         confidence = refined
 
             strong_inputs = [cutmix(view.cuda(), box) for view, box in zip(views, boxes)]
+            aux_x = None
+            aux_strong = ()
             if strong_views == 1:
-                pred_x, pred_s = model(torch.cat((img_x, strong_inputs[0]))).split(
-                    [len(img_x), len(img_u_w)])
+                aux_samples = len(img_x) + (len(img_u_w) if semantic_unlabeled else 0) if semantic_mode else 0
+                output = model(torch.cat((img_x, strong_inputs[0])), aux_samples=aux_samples)
+                if semantic_mode:
+                    output, auxiliary = output
+                    aux_x = auxiliary[:len(img_x)]
+                    if semantic_unlabeled:
+                        aux_strong = (auxiliary[len(img_x):],)
+                pred_x, pred_s = output.split([len(img_x), len(img_u_w)])
                 predictions = (pred_s,)
             else:
-                pred_x, pred_strong = model(img_x, strong_batch=torch.cat(strong_inputs), comp_drop=comp_drop)
-                predictions = pred_strong.chunk(2)
+                labeled, strong = model(
+                    img_x, strong_batch=torch.cat(strong_inputs), comp_drop=comp_drop,
+                    aux_samples=len(img_x) if semantic_mode else 0, strong_aux=semantic_unlabeled
+                )
+                pred_x, aux_x = labeled if semantic_mode else (labeled, None)
+                if semantic_unlabeled:
+                    strong, auxiliary = strong
+                    aux_strong = auxiliary.chunk(2)
+                predictions = strong.chunk(2)
 
             if ablation and cfg['criterion']['name'] == 'CELoss':
                 loss_x = nn.functional.cross_entropy(
@@ -317,6 +348,22 @@ def main():
                 valid_pixels.append(mixed_valid.sum())
             loss_u_s = torch.stack(loss_s).mean()
             loss = (loss_x + loss_u_s) / 2.0
+            if semantic_mode:
+                aux_labels = semantic_targets(mask_x, cfg['dataset'])
+                aux_loss_x = nn.functional.cross_entropy(aux_x, aux_labels, reduction='sum', ignore_index=255)
+                aux_loss_x = aux_loss_x / (aux_labels != 255).sum().clamp_min(1)
+                loss = loss + semantic_weight * aux_loss_x
+                if semantic_unlabeled:
+                    semantic_losses = []
+                    weak_labels = semantic_targets(original_labels, cfg['dataset'])
+                    for aux, box in zip(aux_strong, boxes):
+                        labels_mix = cutmix(weak_labels, box)
+                        selected = cutmix(valid & (original_conf >= cfg['conf_thresh']), box)
+                        ce = nn.functional.cross_entropy(aux, labels_mix, reduction='none', ignore_index=255)
+                        semantic_losses.append((ce * selected).sum() / cutmix(valid, box).sum().clamp_min(1))
+                    aux_loss_u = torch.stack(semantic_losses).mean()
+                    loss = loss + semantic_weight * aux_loss_u
+
             weight = cosine_ramp(iters, total_iters, soft_peak)
             if soft_peak:
                 loss = loss + weight * torch.stack(loss_soft).mean()
@@ -328,6 +375,12 @@ def main():
             if soft_peak and rank == 0:
                 shared_grad = model.module.backbone.norm.weight.grad
                 writer.add_scalar('train/shared_grad_norm', shared_grad.norm().item(), iters)
+            if semantic_mode and rank == 0:
+                projection_grad = model.module.semantic_head.projection.weight.grad
+                writer.add_scalar('train/semantic_projection_grad_norm', projection_grad.norm().item(), iters)
+                writer.add_scalar('train/semantic_labeled_loss', aux_loss_x.item(), iters)
+                if semantic_unlabeled:
+                    writer.add_scalar('train/semantic_unlabeled_loss', aux_loss_u.item(), iters)
             optimizer.step()
 
             total_loss.update(loss.item())
@@ -352,8 +405,9 @@ def main():
 
             for param, param_ema in zip(model.parameters(), model_ema.parameters()):
                 param_ema.copy_(param_ema * ema_ratio + param.detach() * (1 - ema_ratio))
-            for buffer, buffer_ema in zip(model.buffers(), model_ema.buffers()):
-                buffer_ema.copy_(buffer_ema * ema_ratio + buffer.detach() * (1 - ema_ratio))
+            for (name, buffer), buffer_ema in zip(model.named_buffers(), model_ema.buffers()):
+                if name != 'module.semantic_head.prototypes':
+                    buffer_ema.copy_(buffer_ema * ema_ratio + buffer.detach() * (1 - ema_ratio))
 
             if ablation:
                 counts = torch.stack([purification_counts(

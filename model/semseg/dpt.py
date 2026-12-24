@@ -116,6 +116,23 @@ class DPTHead(nn.Module):
         return out
 
 
+class CosineSemanticHead(nn.Module):
+    def __init__(self, features, prototypes, learnable, scale):
+        super().__init__()
+        self.projection = nn.Linear(features, prototypes.shape[1], bias=False)
+        if learnable:
+            self.prototypes = nn.Parameter(prototypes.clone())
+        else:
+            self.register_buffer('prototypes', prototypes.clone())
+        self.scale = scale
+
+    def forward(self, tokens, patch_h, patch_w):
+        tokens = F.normalize(self.projection(tokens), dim=-1)
+        prototypes = F.normalize(self.prototypes, dim=-1)
+        logits = self.scale * (tokens @ prototypes.T)
+        return logits.transpose(1, 2).reshape(tokens.shape[0], -1, patch_h, patch_w)
+
+
 class DPT(nn.Module):
     def __init__(
         self, 
@@ -140,17 +157,22 @@ class DPT(nn.Module):
         self.head = DPTHead(nclass, self.backbone.embed_dim, features, use_bn, out_channels=out_channels)
         
         self.binomial = torch.distributions.binomial.Binomial(probs=0.5)
+        self.semantic_head = None
+
+    def enable_semantic_head(self, prototypes, learnable=False, scale=10.0):
+        self.semantic_head = CosineSemanticHead(self.backbone.embed_dim, prototypes, learnable, scale)
         
     def lock_backbone(self):
         for p in self.backbone.parameters():
             p.requires_grad = False
     
-    def forward(self, x, comp_drop=False, strong_batch=None):
+    def forward(self, x, comp_drop=False, strong_batch=None, aux_samples=0, strong_aux=False):
         if strong_batch is not None:
-            return self._forward(x), self._forward(strong_batch, comp_drop)
-        return self._forward(x, comp_drop)
+            return (self._forward(x, aux_samples=aux_samples),
+                    self._forward(strong_batch, comp_drop, len(strong_batch) if strong_aux else 0))
+        return self._forward(x, comp_drop, aux_samples)
 
-    def _forward(self, x, comp_drop=False):
+    def _forward(self, x, comp_drop=False, aux_samples=0):
         patch_h, patch_w = x.shape[-2] // 14, x.shape[-1] // 14
         
         features = self.backbone.get_intermediate_layers(
@@ -172,15 +194,12 @@ class DPT(nn.Module):
             
             dropout_mask = torch.cat((dropout_mask1, dropout_mask2))
             
-            features = (feature * dropout_mask.unsqueeze(1) for feature in features)
-            
-            out = self.head(features, patch_h, patch_w)
-            
-            out = F.interpolate(out, (patch_h * 14, patch_w * 14), mode='bilinear', align_corners=True)
-            
-            return out
-        
+            features = tuple(feature * dropout_mask.unsqueeze(1) for feature in features)
+
+        size = (patch_h * 14, patch_w * 14)
         out = self.head(features, patch_h, patch_w)
-        out = F.interpolate(out, (patch_h * 14, patch_w * 14), mode='bilinear', align_corners=True)
-        
+        out = F.interpolate(out, size, mode='bilinear', align_corners=True)
+        if aux_samples:
+            semantic = self.semantic_head(features[-1][:aux_samples], patch_h, patch_w)
+            return out, F.interpolate(semantic, size, mode='bilinear', align_corners=True)
         return out
