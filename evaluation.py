@@ -1,25 +1,54 @@
-import argparse
 import torch
 import numpy as np
 import torch.distributed as dist
 import torch.nn.functional as F
-from util.utils import count_params, AverageMeter, intersectionAndUnion, init_log
+from util.utils import intersectionAndUnion
+
+
+def boundary_iou_counts(pred, target, nclass, radius):
+    """Class-wise intersections and unions of the two inner boundary bands."""
+    classes = torch.arange(nclass, device=pred.device)[None, :, None, None]
+    valid = (target != 255).unsqueeze(1)
+    target_masks = target.unsqueeze(1) == classes
+    pred_masks = pred.unsqueeze(1) == classes
+
+    def inner_band(masks):
+        exterior = (~masks & valid).float()
+        near_exterior = F.max_pool2d(exterior, (1, 2 * radius + 1), 1, (0, radius))
+        near_exterior = F.max_pool2d(near_exterior, (2 * radius + 1, 1), 1, (radius, 0))
+        return masks & valid & (near_exterior > 0)
+
+    pred_band, target_band = inner_band(pred_masks), inner_band(target_masks)
+    intersection = (pred_band & target_band).sum(dim=(0, 2, 3))
+    union = (pred_band | target_band).sum(dim=(0, 2, 3))
+    return torch.stack((intersection, union))
+
+
+def boundary_iou_percent(counts):
+    intersection, union = counts.cpu().numpy()
+    values = np.full(union.shape, np.nan, dtype=np.float64)
+    return np.divide(100.0 * intersection, union, out=values, where=union != 0)
+
 
 def evaluate(model, loader, mode, cfg, multiplier=None):
     model.eval()
     assert mode in ['original', 'center_crop', 'sliding_window']
-    intersection_meter = AverageMeter()
-    union_meter = AverageMeter()
+    nclass = cfg['nclass']
+    radius = cfg.get('boundary_iou_radius', 0)
+    device = next(model.parameters()).device
+    counts = torch.zeros((2, nclass), dtype=torch.int64, device=device)
+    boundary_counts = torch.zeros_like(counts) if radius else None
+    rank, world_size = dist.get_rank(), dist.get_world_size()
 
     with torch.no_grad():
-        for img, mask, id in loader:
+        for index, (img, mask, _) in enumerate(loader):
             
             img = img.cuda()
                 
             if mode == 'sliding_window':
                 grid = cfg['crop_size']
                 b, _, h, w = img.shape
-                final = torch.zeros(b, 19, h, w).cuda()
+                final = torch.zeros(b, nclass, h, w, device=device)
                 
                 row = 0
                 while row < h:
@@ -54,21 +83,20 @@ def evaluate(model, loader, mode, cfg, multiplier=None):
             
             pred = pred.argmax(dim=1)
 
-            intersection, union, target = \
-                intersectionAndUnion(pred.cpu().numpy(), mask.numpy(), cfg['nclass'], 255)
+            # DistributedSampler pads its final indices. All ranks run the
+            # same number of forwards, but only real samples enter the metrics.
+            if index * world_size + rank >= len(loader.dataset):
+                continue
+            intersection, union, _ = intersectionAndUnion(pred.cpu().numpy(), mask.numpy(), nclass, 255)
+            counts += torch.as_tensor(np.stack((intersection, union)), device=device)
+            if boundary_counts is not None:
+                boundary_counts += boundary_iou_counts(pred, mask.to(device), nclass, radius)
 
-            reduced_intersection = torch.from_numpy(intersection).cuda()
-            reduced_union = torch.from_numpy(union).cuda()
-            reduced_target = torch.from_numpy(target).cuda()
-
-            dist.all_reduce(reduced_intersection)
-            dist.all_reduce(reduced_union)
-            dist.all_reduce(reduced_target)
-
-            intersection_meter.update(reduced_intersection.cpu().numpy())
-            union_meter.update(reduced_union.cpu().numpy())
-
-    iou_class = intersection_meter.sum / (union_meter.sum + 1e-10) * 100.0
-    mIOU = np.mean(iou_class)
-
-    return mIOU, iou_class
+    dist.all_reduce(counts)
+    intersection, union = counts.cpu().numpy()
+    iou_class = intersection / (union + 1e-10) * 100.0
+    boundary_iou = None
+    if boundary_counts is not None:
+        dist.all_reduce(boundary_counts)
+        boundary_iou = boundary_iou_percent(boundary_counts)
+    return iou_class.mean(), iou_class, boundary_iou

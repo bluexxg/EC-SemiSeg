@@ -1,0 +1,12 @@
+/datasets/
+/pretrained/
+/exp/
+/output/
+__pycache__/
+*.py[cod]
+*.pth
+*.pt
+*.safetensors
+*.log
+*.tar.gz
+.idea/

@@ -1,0 +1,26 @@
+dataset: potsdam
+nclass: 6
+crop_size: 518
+data_root: datasets/Potsdam
+
+epochs: 50
+batch_size: 4 # per GPU
+lr: 0.000005
+lr_multi: 40.0
+criterion:
+  name: CELoss
+  kwargs:
+    ignore_index: 255
+conf_thresh: 0.95
+seed: 0
+amp: true
+
+model: dpt
+backbone: dinov2_small
+lock_backbone: false
+use_vlm_pp: false
+
+boundary_iou_radius: 2 # inner bands in pixels at the original evaluation resolution
+ceer:
+  enabled: true
+  warmup_epochs: 5

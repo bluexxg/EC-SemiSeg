@@ -2,7 +2,7 @@
 dataset: loveda
 nclass: 8
 crop_size: 518
-data_root: LoveDA
+data_root: datasets/LoveDA
 
 # arguments for training
 epochs: 20
@@ -22,5 +22,6 @@ lock_backbone: False
 
 use_vlm_pp: true
 vlm_type: qwen_vl
+qwen_model_name: pretrained/qwen2_5_vl_3b_instruct
 vlm_pp_conf_threshold: 0.7
 use_vlm_on_mismatch: true

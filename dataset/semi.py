@@ -26,7 +26,8 @@ class SemiDataset(Dataset):
                 self.ids *= math.ceil(nsample / len(self.ids))
                 self.ids = self.ids[:nsample]
         else:
-            with open('splits/%s/val.txt' % name, 'r') as f:
+            split = 'test' if mode == 'test' else 'val'
+            with open('splits/%s/%s.txt' % (name, split), 'r') as f:
                 self.ids = f.read().splitlines()
 
     def __getitem__(self, item):
@@ -37,7 +38,7 @@ class SemiDataset(Dataset):
         else:
             mask = Image.fromarray(np.array(Image.open(os.path.join(self.root, id.split(' ')[1])))) 
         
-        if self.mode == 'val':
+        if self.mode in ('val', 'test'):
             img, mask = normalize(img, mask)
             return img, mask, id
 

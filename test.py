@@ -8,6 +8,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 import math
 from dataset.semi import SemiDataset
+from evaluation import boundary_iou_counts, boundary_iou_percent
 
 try:
     from model.semseg.dpt import DPT
@@ -19,6 +20,8 @@ def get_parser():
     parser = argparse.ArgumentParser(description='SemiEarth Testing')
     parser.add_argument('--config', type=str, required=True, help='config file path')
     parser.add_argument('--checkpoint', type=str, required=True, help='path to best.pth')
+    parser.add_argument('--split', choices=('val', 'test'), default='val')
+    parser.add_argument('--weights', choices=('student', 'ema'), default='student')
     parser.add_argument('--save-path', type=str, default=None, help='path to save visual results')
     return parser
 
@@ -46,7 +49,7 @@ def test(args):
     val_dataset = SemiDataset(
         name=cfg['dataset'],
         root=cfg['data_root'],
-        mode='val',
+        mode=args.split,
         size=cfg['crop_size']
     )
 
@@ -57,7 +60,7 @@ def test(args):
         num_workers=4,
         pin_memory=True
     )
-    print(f"Dataset: {cfg['dataset']}, Val images: {len(val_dataset)}")
+    print(f"Dataset: {cfg['dataset']}, {args.split} images: {len(val_dataset)}")
 
     raw_backbone = cfg['backbone']
 
@@ -92,7 +95,9 @@ def test(args):
     print(f"Loading checkpoint: {args.checkpoint}")
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
 
-    if 'model' in checkpoint:
+    if args.weights == 'ema':
+        state_dict = checkpoint['model_ema']
+    elif 'model' in checkpoint:
         state_dict = checkpoint['model']
     else:
         state_dict = checkpoint
@@ -117,6 +122,8 @@ def test(args):
 
     intersection_meter = 0
     union_meter = 0
+    radius = cfg.get('boundary_iou_radius', 0)
+    boundary_counts = torch.zeros((2, n_classes), dtype=torch.int64, device='cuda') if radius else None
 
     print("Start evaluating...")
     if args.save_path and not os.path.exists(args.save_path):
@@ -148,8 +155,15 @@ def test(args):
 
             pred = torch.argmax(pred, dim=1)
 
+            if boundary_counts is not None:
+                boundary_counts += boundary_iou_counts(pred, mask, n_classes, radius)
             pred_np = pred.cpu().numpy()
             mask_np = mask.cpu().numpy()
+
+            # LoveDA label 0 is ignore; exclude these GT pixels from IoU counts.
+            if cfg['dataset'].lower() == 'loveda':
+                mask_np = mask_np.copy()
+                mask_np[mask_np == 0] = 255
 
             if args.save_path:
                 from PIL import Image
@@ -166,12 +180,20 @@ def test(args):
             union_meter += union
 
     iou_class = intersection_meter / (union_meter + 1e-10)
-    mIoU = np.mean(iou_class)
+    if cfg['dataset'].lower() == 'loveda':
+        # LoveDA mIoU averages semantic classes 1-7, excluding ignore class 0.
+        mIoU = np.mean(iou_class[1:])
+    else:
+        mIoU = np.mean(iou_class)
 
     print("------------------------------------------------")
+    boundary_iou = boundary_iou_percent(boundary_counts) if boundary_counts is not None else None
     for i, iou in enumerate(iou_class):
-        print(f"Class {i}: {iou * 100:.2f}")
+        suffix = f", Boundary IoU: {boundary_iou[i]:.2f}" if boundary_iou is not None else ""
+        print(f"Class {i}: {iou * 100:.2f}{suffix}")
     print(f"mIoU: {mIoU * 100:.2f}")
+    if cfg['dataset'] == 'potsdam':
+        print(f"mIoU-5: {iou_class[:-1].mean() * 100:.2f}")
     print("------------------------------------------------")
 
 if __name__ == '__main__':
