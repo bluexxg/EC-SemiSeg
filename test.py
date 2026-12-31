@@ -151,6 +151,11 @@ def test(args):
             pred_np = pred.cpu().numpy()
             mask_np = mask.cpu().numpy()
 
+            # LoveDA label 0 is ignore; exclude these GT pixels from IoU counts.
+            if cfg['dataset'].lower() == 'loveda':
+                mask_np = mask_np.copy()
+                mask_np[mask_np == 0] = 255
+
             if args.save_path:
                 from PIL import Image
                 name = filename[0] if isinstance(filename, (list, tuple)) else f"{i}"
@@ -166,7 +171,11 @@ def test(args):
             union_meter += union
 
     iou_class = intersection_meter / (union_meter + 1e-10)
-    mIoU = np.mean(iou_class)
+    if cfg['dataset'].lower() == 'loveda':
+        # LoveDA mIoU averages semantic classes 1-7, excluding ignore class 0.
+        mIoU = np.mean(iou_class[1:])
+    else:
+        mIoU = np.mean(iou_class)
 
     print("------------------------------------------------")
     for i, iou in enumerate(iou_class):

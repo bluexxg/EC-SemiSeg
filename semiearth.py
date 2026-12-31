@@ -3,18 +3,19 @@ from copy import deepcopy
 import logging
 import os
 import pprint
+from time import perf_counter
 
 import torch
 from torch import nn
 import torch.backends.cudnn as cudnn
 from torch.optim import AdamW
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 import yaml
 
 from dataset.semi import SemiDataset
 from model.semseg.dpt import DPT
-from model.semseg.vlm_pp import QwenVLPurifiedSemi
+from model.semseg.region_purification import refresh_prototypes, region_targets
 from evaluation import evaluate
 from util.classes import CLASSES
 from util.ohem import ProbOhemCrossEntropy2d
@@ -22,25 +23,13 @@ from util.utils import count_params, init_log, AverageMeter
 from util.dist_helper import setup_distributed
 
 parser = argparse.ArgumentParser(
-    description='Vision-Language Model Purified Semi-Supervised Semantic Segmentation for Remote Sensing Images')
+    description='SemiEarth with SAM region and labeled prototype pseudo-label purification')
 parser.add_argument('--config', type=str, required=True)
 parser.add_argument('--labeled-id-path', type=str, required=True)
 parser.add_argument('--unlabeled-id-path', type=str, required=True)
 parser.add_argument('--save-path', type=str, required=True)
 parser.add_argument('--local_rank', '--local-rank', default=0, type=int)
 parser.add_argument('--port', default=None, type=int)
-
-def get_vlm_purify(cfg, model, model_ema):
-    vlm_type = cfg.get('vlm_type')
-    class_names = CLASSES[cfg['dataset']]
-
-    if vlm_type == 'qwen_vl':
-        return QwenVLPurifiedSemi(cfg, model, model_ema, class_names)
-    elif vlm_type == 'none':
-        return None
-    else:
-        raise ValueError(f"Unknown VLM type: {vlm_type}. "
-                         f"Supported: 'qwen_vl', 'none'")
 
 def main():
     args = parser.parse_args()
@@ -145,14 +134,24 @@ def main():
 
     criterion_u = nn.CrossEntropyLoss(reduction='none').cuda(local_rank)
 
+    purification = cfg['region_purification']
     trainset_u = SemiDataset(
-        cfg['dataset'], cfg['data_root'], 'train_u', cfg['crop_size'], args.unlabeled_id_path
+        cfg['dataset'], cfg['data_root'], 'train_u', cfg['crop_size'], args.unlabeled_id_path,
+        region_root=purification['region_root']
     )
     trainset_l = SemiDataset(
         cfg['dataset'], cfg['data_root'], 'train_l', cfg['crop_size'], args.labeled_id_path, nsample=len(trainset_u.ids)
     )
     valset = SemiDataset(
         cfg['dataset'], cfg['data_root'], 'val'
+    )
+    prototype_set = SemiDataset(
+        cfg['dataset'], cfg['data_root'], 'train_l', cfg['crop_size'], args.labeled_id_path
+    )
+    prototype_loader = DataLoader(
+        Subset(prototype_set, range(rank, len(prototype_set), world_size)),
+        batch_size=cfg['batch_size'], num_workers=2, pin_memory=True,
+        generator=torch.Generator(),
     )
 
     trainsampler_l = torch.utils.data.distributed.DistributedSampler(trainset_l)
@@ -189,10 +188,6 @@ def main():
         if rank == 0:
             logger.info('************ Load from checkpoint at epoch %i\n' % epoch)
 
-    vlm_purify = None
-    if cfg.get('use_vlm_pp', True):
-        vlm_purify = get_vlm_purify(cfg, model, model_ema)
-
     for epoch in range(epoch + 1, cfg['epochs']):
         if rank == 0:
             logger.info('===========> Epoch: {:}, Previous best: {:.2f} @epoch-{:}, '
@@ -204,6 +199,21 @@ def main():
         total_loss_s = AverageMeter()
         total_mask_ratio = AverageMeter()
         total_throughput = AverageMeter()
+        epoch_start = perf_counter()
+        active_epochs = max(0, epoch + 1 - purification['warmup_epochs'])
+        recovery_scale = purification['max_loss_weight'] * min(
+            1, active_epochs / purification['recovery_ramp_epochs']
+        )
+        correction_epochs = max(0, epoch + 1 - purification['correction_start_epoch'])
+        correction_scale = purification['max_correction_weight'] * min(
+            1, correction_epochs / purification['correction_ramp_epochs']
+        )
+        region_counts = torch.zeros(3, dtype=torch.long, device=torch.device('cuda', local_rank))
+        if recovery_scale:
+            prototype_loader.generator.manual_seed(epoch * world_size + rank)
+            prototypes, available = refresh_prototypes(
+                model_ema, prototype_loader, cfg['nclass'], region_counts.device
+            )
 
         trainloader_l.sampler.set_epoch(epoch)
         trainloader_u.sampler.set_epoch(epoch)
@@ -213,7 +223,7 @@ def main():
         model.train()
 
         for i, ((img_x, mask_x),
-                (img_u_w, img_u_s, _, ignore_mask, cutmix_box, _)) in enumerate(loader):
+                (img_u_w, img_u_s, _, ignore_mask, cutmix_box, _, regions, slots)) in enumerate(loader):
             _iter_start = torch.cuda.Event(enable_timing=True)
             _iter_end = torch.cuda.Event(enable_timing=True)
             _iter_start.record()
@@ -223,16 +233,21 @@ def main():
             ignore_mask, cutmix_box = ignore_mask.cuda(), cutmix_box.cuda()
 
             with torch.no_grad():
-                pred_u_w = model_ema(img_u_w).detach()
+                if recovery_scale:
+                    pred_u_w, tokens = model_ema(img_u_w, return_tokens=True)
+                else:
+                    pred_u_w = model_ema(img_u_w)
                 conf_u_w = pred_u_w.softmax(dim=1).max(dim=1)[0]
                 mask_u_w = pred_u_w.argmax(dim=1)
-                if vlm_purify is not None:
-                    vlm_type = cfg.get('vlm_type')
-                    if vlm_type in ['qwen_vl']:
-                        if cfg.get('use_vlm_on_mismatch', True):
-                            conf_u_w, mask_u_w = vlm_purify.get_qwen_purify(img_u_w, mask_u_w, conf_u_w)
-                        else:
-                            conf_u_w = vlm_purify.get_qwen_purify(img_u_w, mask_u_w, conf_u_w)
+                if recovery_scale:
+                    refined_labels, weights, changed = region_targets(
+                        regions.cuda(non_blocking=True).long(), int(slots.max()), mask_u_w, conf_u_w,
+                        ignore_mask != 255, tokens, prototypes, available, cfg['conf_thresh'], purification
+                    )
+                    weights = weights * torch.where(changed, correction_scale, 1.0)
+                    mixed_weights = torch.where(cutmix_box == 1, weights.flip(0), weights)
+                    mixed_labels = torch.where(cutmix_box == 1, refined_labels.flip(0), refined_labels)
+                    mixed_changed = torch.where(cutmix_box == 1, changed.flip(0), changed)
             img_u_s[cutmix_box.unsqueeze(1).expand(img_u_s.shape) == 1] = img_u_s.flip(0)[
                 cutmix_box.unsqueeze(1).expand(img_u_s.shape) == 1]
 
@@ -249,7 +264,16 @@ def main():
 
             loss_u_s = criterion_u(pred_u_s, mask_u_w_cutmixed)
             loss_u_s = loss_u_s * ((conf_u_w_cutmixed >= cfg['conf_thresh']) & (ignore_mask_cutmixed != 255))
-            loss_u_s = loss_u_s.sum() / (ignore_mask_cutmixed != 255).sum().item()
+            valid_count = max(1, (ignore_mask_cutmixed != 255).sum().item())
+            loss_u_s = loss_u_s.sum() / valid_count
+            if recovery_scale:
+                region_loss = (criterion_u(pred_u_s, mixed_labels) * mixed_weights).sum() / valid_count
+                loss_u_s = loss_u_s + recovery_scale * region_loss
+                region_counts += torch.stack((
+                    ((mixed_weights > 0) & ~mixed_changed).sum(),
+                    ((mixed_weights > 0) & mixed_changed).sum(),
+                    (ignore_mask_cutmixed != 255).sum(),
+                ))
 
             loss = (loss_x + loss_u_s) / 2.0
 
@@ -302,6 +326,15 @@ def main():
                     )
                 )
 
+        train_seconds = perf_counter() - epoch_start
+        torch.distributed.all_reduce(region_counts)
+        if rank == 0:
+            restored, corrected, valid_pixels = region_counts.tolist()
+            logger.info('[Epoch %d] Train seconds: %.2f | SAM recovered: %d | corrected: %d | valid: %d',
+                        epoch, train_seconds, restored, corrected, valid_pixels)
+            writer.add_scalar('cost/train_seconds', train_seconds, epoch)
+            writer.add_scalar('region/recovered', restored, epoch)
+            writer.add_scalar('region/corrected', corrected, epoch)
         eval_mode = 'sliding_window' if cfg['dataset'] == '-' else 'original'
         mIoU, iou_class = evaluate(model, valloader, eval_mode, cfg, multiplier=14)
         mIoU_ema, iou_class_ema = evaluate(model_ema, valloader, eval_mode, cfg, multiplier=14)

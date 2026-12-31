@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 # modify these augments if you want to try other datasets, splits or methods
 # dataset: ['pascal', 'cityscapes', 'ade20k', 'coco']
@@ -23,4 +24,4 @@ python -m torch.distributed.launch \
     --master_port=$2 \
     $method.py \
     --config=$config --labeled-id-path $labeled_id_path --unlabeled-id-path $unlabeled_id_path \
-    --save-path $save_path --port $2 2>&1 | tee $save_path/out.log
+    --save-path $save_path --port $2 2>&1 | tee -a "$save_path/out.log"

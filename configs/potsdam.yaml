@@ -2,7 +2,7 @@
 dataset: potsdam
 nclass: 6
 crop_size: 518
-data_root: Potsdam
+data_root: datasets/Potsdam
 
 # arguments for training
 epochs: 50
@@ -20,7 +20,16 @@ model: dpt
 backbone: dinov2_small
 lock_backbone: False
 
-use_vlm_pp: true
-vlm_type: qwen_vl
-vlm_pp_conf_threshold: 0.7
-use_vlm_on_mismatch: true
+region_purification:
+  region_root: exp/potsdam/5_100/sam_regions
+  min_anchors: 4
+  min_anchor_fraction: 0.10
+  min_purity: 0.80
+  min_prototype_margin: 0.05
+  prototype_temperature: 0.10
+  warmup_epochs: 5
+  recovery_ramp_epochs: 5
+  correction_start_epoch: 10
+  correction_ramp_epochs: 10
+  max_loss_weight: 0.5
+  max_correction_weight: 0.5

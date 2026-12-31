@@ -4,6 +4,7 @@ from copy import deepcopy
 import math
 import numpy as np
 import os
+from pathlib import Path
 import random
 
 from PIL import Image
@@ -13,11 +14,12 @@ from torchvision import transforms
 
 
 class SemiDataset(Dataset):
-    def __init__(self, name, root, mode, size=None, id_path=None, nsample=None):
+    def __init__(self, name, root, mode, size=None, id_path=None, nsample=None, region_root=None):
         self.name = name
         self.root = root
         self.mode = mode
         self.size = size
+        self.region_root = Path(region_root) if region_root is not None else None
         
         if mode == 'train_l' or mode == 'train_u':
             with open(id_path, 'r') as f:
@@ -32,7 +34,13 @@ class SemiDataset(Dataset):
     def __getitem__(self, item):
         id = self.ids[item]
         img = Image.open(os.path.join(self.root, id.split(' ')[0])).convert('RGB')
-        if self.mode == 'train_u':
+        if self.mode == 'train_u' and self.region_root is not None:
+            region_path = self.region_root / Path(id.split(' ')[0]).with_suffix('.png')
+            with Image.open(region_path) as regions:
+                mask = regions.convert('I')
+            if mask.size != img.size:
+                raise ValueError(f'SAM region map size differs from image: {region_path}')
+        elif self.mode == 'train_u':
             mask = Image.fromarray(np.zeros((img.size[1], img.size[0]), dtype=np.uint8))
         else:
             mask = Image.fromarray(np.array(Image.open(os.path.join(self.root, id.split(' ')[1])))) 
@@ -42,7 +50,8 @@ class SemiDataset(Dataset):
             return img, mask, id
 
         img, mask = resize(img, mask, (0.5, 2.0))
-        ignore_value = 254 if self.mode == 'train_u' else 255
+        has_regions = self.mode == 'train_u' and self.region_root is not None
+        ignore_value = -1 if has_regions else (254 if self.mode == 'train_u' else 255)
         img, mask = crop(img, mask, self.size, ignore_value)
         img, mask = hflip(img, mask, p=0.5)
 
@@ -67,6 +76,13 @@ class SemiDataset(Dataset):
 
         img_s1, ignore_mask = normalize(img_s1, ignore_mask)
         img_s2 = normalize(img_s2)
+
+        if has_regions:
+            regions = np.array(mask, dtype=np.int32)
+            ignore_mask[torch.from_numpy(regions < 0)] = 255
+            np.maximum(regions, 0, out=regions)
+            return (normalize(img_w), img_s1, img_s2, ignore_mask, cutmix_box1, cutmix_box2,
+                    torch.from_numpy(regions), int(regions.max()) + 1)
 
         mask = torch.from_numpy(np.array(mask)).long()
         ignore_mask[mask == 254] = 255
